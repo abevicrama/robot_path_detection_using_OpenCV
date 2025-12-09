@@ -1,0 +1,36 @@
+{
+  "hsv_thresholds": {
+    "lower": { "H": 0, "S": 0, "V": 0 },
+    "upper": { "H": 180, "S": 255, "V": 255 }
+  },
+
+  "preprocessing": {
+    "resize_width": 320,
+    "resize_height": 240,
+    "blur_kernel": 5
+  },
+
+  "roi": {
+    "top_ratio": 0.5,
+    "bottom_ratio": 1.0
+  },
+
+  "morphology": {
+    "use_opening": true,
+    "use_closing": true,
+    "kernel_size": 5
+  },
+
+  "contour": {
+    "min_area": 500,
+    "max_area": 50000
+  },
+
+  "steering": {
+    "center_tolerance": 20,
+    "command_forward": "FORWARD",
+    "command_left": "LEFT",
+    "command_right": "RIGHT",
+    "command_stop": "STOP"
+  }
+}
