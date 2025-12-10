@@ -68,10 +68,6 @@ INDEX_HTML = """
             <p>Camera</p>
             <video id="videoInput" autoplay playsinline muted></video>
         </div>
-        <div>
-            <p>Fusion View (Color+Edge+Flow)</p>
-            <img id="maskOutput" src="" style="width:100%; max-width:320px; border:2px solid #444; background: black;"/>
-        </div>
     </div>
     
     <canvas id="canvasInput" style="display:none;"></canvas>
@@ -111,13 +107,12 @@ INDEX_HTML = """
         const video = document.getElementById('videoInput');
         const canvasInput = document.getElementById('canvasInput');
         const contextInput = canvasInput.getContext('2d');
-        const maskImg = document.getElementById('maskOutput');
         const commandDisplay = document.getElementById('command');
         const motionDisplay = document.getElementById('motion');
 
         socket.on('connect', () => {
-            console.log("Connected");
-            startCamera();
+             console.log("Connected");
+             startCamera();
         });
 
         socket.on('steering_update', (data) => {
@@ -131,12 +126,8 @@ INDEX_HTML = """
             }
         });
 
-        socket.on('mask_update', (data) => {
-            maskImg.src = "data:image/jpeg;base64," + data;
-        });
-
         function startCamera() {
-            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 640 } })
+            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } } })
                 .then(stream => {
                     video.srcObject = stream;
                     setInterval(sendFrame, 100); 
@@ -327,16 +318,23 @@ def handle_video_frame(data):
         if frame is None:
             return
 
+        # Force Landscape
+        h, w, _ = frame.shape
+        if h > w:
+            frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+
         roi_mask, vis_img, motion_status, speed = detect_path_and_flow(frame)
         command, final_status = calculate_steering(roi_mask, motion_status, speed)
         
         socketio.emit('steering_update', {'command': command, 'motion': final_status})
         
+        # Overlay Status
+        cv2.putText(vis_img, f"CMD: {command}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+        cv2.putText(vis_img, f"Motion: {final_status} ({speed:.1f})", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+        
         frame_count += 1
-        if frame_count % 3 == 0:
-            _, buffer = cv2.imencode('.jpg', vis_img)
-            mask_base64 = base64.b64encode(buffer).decode('utf-8')
-            socketio.emit('mask_update', mask_base64)
+        cv2.imshow("Server Preview", vis_img)
+        cv2.waitKey(1)
         
     except Exception as e:
         print(f"Error: {e}")
