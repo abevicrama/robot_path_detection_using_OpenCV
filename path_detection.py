@@ -8,13 +8,46 @@ import cv2
 import numpy as np
 import base64
 import os
+import time
 from flask import Flask, render_template_string
 from flask_socketio import SocketIO
+from typing import List
+
+# --- HARDWARE CHECK ---
+try:
+    from gpiozero import Servo, DistanceSensor
+    from gpiozero.pins.pigpio import PiGPIOFactory
+    factory = PiGPIOFactory()
+    IS_HARDWARE_READY = True
+except ImportError:
+    print("Warning: gpiozero not found. Running in MOCK mode.")
+    IS_HARDWARE_READY = False
+    factory = None
+except Exception as e:
+    print(f"Hardware Error: {e}. Running in MOCK mode.")
+    IS_HARDWARE_READY = False
+    factory = None
 
 # --- CONFIGURATION ---
-PORT = 5000
-SSL_CERT = "./ssl.crt"
-SSL_KEY = "./ssl.key"
+class Config:
+    PORT = 5000
+    SSL_CERT = "./ssl.crt"
+    SSL_KEY = "./ssl.key"
+    
+    # Lidar / Ultrasonic
+    PIN_LIDAR_SERVO = 25
+    PIN_ULTRA_TRIG = 23
+    PIN_ULTRA_ECHO = 24
+    
+    # Servo Settings
+    SERVO_MIN_PULSE = 0.5/1000
+    SERVO_MAX_PULSE = 2.5/1000
+    
+    # Lidar Settings
+    LIDAR_MAX_DIST = 4.0 # meters
+    SAFE_DISTANCE = 0.3 # 30 cm stop distance
+
+config = Config()
 
 # Default Thresholds
 hsv_lower = np.array([0, 0, 0])      
@@ -186,6 +219,48 @@ def handle_hsv_update(data):
     hsv_upper = np.array(data['upper'])
     print(f"Update -> Lower: {hsv_lower}, Upper: {hsv_upper}")
 
+# --- LIDAR CLASS ---
+class LidarScanner:
+    def __init__(self):
+        if IS_HARDWARE_READY and factory:
+            self.servo = Servo(config.PIN_LIDAR_SERVO, pin_factory=factory,
+                               min_pulse_width=config.SERVO_MIN_PULSE, max_pulse_width=config.SERVO_MAX_PULSE)
+            self.sensor = DistanceSensor(echo=config.PIN_ULTRA_ECHO, trigger=config.PIN_ULTRA_TRIG,
+                                         max_distance=config.LIDAR_MAX_DIST, pin_factory=factory)
+            print("Lidar Initialized")
+        else:
+            print("[Lidar] Mock Initialized")
+
+    def scan(self, steps=20) -> List[float]:
+        """Perform a sweep and return distances."""
+        distances = []
+        if IS_HARDWARE_READY and hasattr(self, 'servo'):
+            # Sweep from -1 to 1
+            for i in range(steps + 1):
+                pos = (i / steps) * 2.0 - 1.0
+                self.servo.value = pos
+                time.sleep(0.05) # Wait for servo
+                dist = self.sensor.distance
+                distances.append(dist)
+            
+            # Reset to center
+            self.servo.value = 0.0
+        else:
+            # print("[Lidar] Performing Mock Scan")
+            distances = [2.0] * (steps + 1) # Mock clear path
+        
+        return distances
+
+    def get_front_distance(self) -> float:
+        """Quick check of distance directly in front."""
+        if IS_HARDWARE_READY and hasattr(self, 'sensor'):
+            # self.servo.value = 0.0 # Assume already clear or fast enough
+            return self.sensor.distance
+        else:
+            return 2.5 # Mock distance > safe dist
+            
+lidar = LidarScanner()
+
 def compute_optical_flow(gray_frame):
     global prev_gray
     motion_status = "Static"
@@ -265,11 +340,19 @@ def detect_path_and_flow(frame):
     
     return roi_mask, vis_img, motion_status, speed
 
-def calculate_steering(roi_mask, motion_status, speed):
+def calculate_steering(roi_mask, motion_status, speed, distance):
     contours, _ = cv2.findContours(roi_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
     
     command = "STOP"
     cx = 0
+    final_status = motion_status
+
+    # --- OBSTACLE AVOIDANCE ---
+    if distance < config.SAFE_DISTANCE:
+        command = "STOP"
+        final_status = f"OBSTACLE! ({distance:.2f}m)"
+        print(f"Obstacle Detected! {distance:.2f}m")
+        return command, final_status
     
     if contours:
         largest_contour = max(contours, key=cv2.contourArea)
@@ -288,7 +371,6 @@ def calculate_steering(roi_mask, motion_status, speed):
 
     # --- STUCK LOGIC ---
     # If we are commanding movement, but optical flow says we are Stopped...
-    final_status = motion_status
     if command in ["FORWARD", "LEFT", "RIGHT"] and motion_status == "Stopped":
          # Maybe we are stuck? Or just started moving?
          # Check speed threshold
@@ -297,7 +379,7 @@ def calculate_steering(roi_mask, motion_status, speed):
              # command = "STOP" # Optional: Force stop if stuck to protect motors? 
              # For now, just warn.
 
-    print(f"Cmd: {command} | Motion: {final_status} ({speed:.2f})")
+    print(f"Cmd: {command} | Motion: {final_status} ({speed:.2f}) | Dist: {distance:.2f}m")
     
     return command, final_status
 
@@ -323,14 +405,18 @@ def handle_video_frame(data):
         if h > w:
             frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
 
+        # Get Lidar Data
+        dist = lidar.get_front_distance()
+
         roi_mask, vis_img, motion_status, speed = detect_path_and_flow(frame)
-        command, final_status = calculate_steering(roi_mask, motion_status, speed)
+        command, final_status = calculate_steering(roi_mask, motion_status, speed, dist)
         
         socketio.emit('steering_update', {'command': command, 'motion': final_status})
         
         # Overlay Status
         cv2.putText(vis_img, f"CMD: {command}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
         cv2.putText(vis_img, f"Motion: {final_status} ({speed:.1f})", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+        cv2.putText(vis_img, f"Dist: {dist:.2f} m", (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if dist < config.SAFE_DISTANCE else (0, 255, 0), 2)
         
         frame_count += 1
         cv2.imshow("Server Preview", vis_img)
@@ -340,23 +426,23 @@ def handle_video_frame(data):
         print(f"Error: {e}")
 
 if __name__ == '__main__':
-    if not os.path.exists(SSL_CERT) or not os.path.exists(SSL_KEY):
+    if not os.path.exists(config.SSL_CERT) or not os.path.exists(config.SSL_KEY):
         try:
             from werkzeug.serving import make_ssl_devcert
             make_ssl_devcert('./ssl', host='0.0.0.0')
         except: pass
 
-    print(f"Starting Robot Server (Advanced CV) on port {PORT}...")
+    print(f"Starting Robot Server (Advanced CV + Lidar) on port {config.PORT}...")
     print(f"Async Mode: {socketio.async_mode}")
     print("Please open https://<YOUR_IP>:5000 in your phone browser.")
     
-    kwargs = {'host': '0.0.0.0', 'port': PORT, 'debug': True}
-    if os.path.exists(SSL_CERT) and os.path.exists(SSL_KEY):
+    kwargs = {'host': '0.0.0.0', 'port': config.PORT, 'debug': True}
+    if os.path.exists(config.SSL_CERT) and os.path.exists(config.SSL_KEY):
         if socketio.async_mode in ['eventlet', 'gevent', 'gevent_uwsgi']:
-            kwargs['certfile'] = SSL_CERT
-            kwargs['keyfile'] = SSL_KEY
+            kwargs['certfile'] = config.SSL_CERT
+            kwargs['keyfile'] = config.SSL_KEY
         else:
-            kwargs['ssl_context'] = (SSL_CERT, SSL_KEY)
+            kwargs['ssl_context'] = (config.SSL_CERT, config.SSL_KEY)
 
     try:
          socketio.run(app, **kwargs)
